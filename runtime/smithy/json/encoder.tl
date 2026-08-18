@@ -1,6 +1,8 @@
 -- smithy-lua runtime: pure Lua JSON encoder
 -- Encodes Lua values to JSON strings. No schema awareness — that's the codec's job.
 
+local smithy = require("smithy")
+
 local record M
     encode: function(v: any): string
     encode_string: function(s: string): string
@@ -74,8 +76,16 @@ end
 
 -- Encode an untyped table (no schema). Detects array vs object by presence of [1].
 local function encode_table(t: {any}, buf: {string}, n: integer): integer
-    if (t as {any})[1] ~= nil or next(t as {any}) == nil then
+    if smithy.is_array(t) then
         return encode_array(t, buf, n)
+    end
+    if (t as {any})[1] ~= nil then
+        return encode_array(t, buf, n)
+    end
+    if next(t as {any}) == nil then
+        -- An empty Lua table is ambiguous. Default to a JSON object, as cjson
+        -- and dkjson do; smithy.mark_array makes an empty sequence explicit.
+        return encode_object(t as {string:any}, {}, buf, n)
     end
     local keys: {string} = {}
     for k in pairs(t as {string:any}) do
@@ -87,6 +97,10 @@ end
 
 encode_value = function(v: any, buf: {string}, n: integer): integer
     local vtype = type(v)
+    if smithy.is_null(v) then
+        n = n + 1; buf[n] = "null"
+        return n
+    end
     if vtype == "string" then
         return encode_string(v as string, buf, n)
     elseif vtype == "number" then

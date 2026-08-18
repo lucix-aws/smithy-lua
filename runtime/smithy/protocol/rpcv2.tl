@@ -3,6 +3,8 @@
 local http = require("smithy.http")
 local prelude = require("smithy.prelude")
 local schema_mod = require("smithy.schema")
+local errors = require("smithy.error")
+local traits = require("smithy.traits")
 
 local record Codec
     serialize: function(Codec, input: {string:any}, schema: schema_mod.Schema): string, any
@@ -39,7 +41,13 @@ end
 
 function M.new_json(settings: {string:any}): M
     local json_codec = require("smithy.codec.json")
-    return new(json_codec.new() as Codec, "rpc-v2-json", "application/json", settings)
+    -- rpcv2Json carries bigInteger/bigDecimal as JSON strings so that
+    -- arbitrary precision survives parsers that coerce numbers to doubles.
+    local codec = json_codec.new({
+        use_string_for_arbitrary_precision = true,
+        ignore_timestamp_format = true,
+    })
+    return new(codec as Codec, "rpc-v2-json", "application/json", settings)
 end
 
 function M:serialize(input: {string:any}, service: schema_mod.ServiceSchema, operation: schema_mod.OperationSchema): http.Request, http.Error
@@ -54,14 +62,30 @@ function M:serialize(input: {string:any}, service: schema_mod.ServiceSchema, ope
 
     local schema = operation.input
     if schema == prelude.Unit then
-        return http.new_request("POST", path, headers, http.string_reader("")), nil
+        return http.new_buffered_request("POST", path, headers, ""), nil
     end
 
     headers["Content-Type"] = self.content_type
+
+    local members = schema:members()
+    if members then
+        local filled: {string:any} = nil
+        for mname, ms in pairs(members) do
+            if input[mname] == nil and ms:trait(traits.IDEMPOTENCY_TOKEN) then
+                if not filled then
+                    filled = {}
+                    for k, v in pairs(input) do filled[k] = v end
+                end
+                filled[mname] = "00000000-0000-4000-8000-000000000000"
+            end
+        end
+        if filled then input = filled end
+    end
+
     local body_str, err = self.codec:serialize(input, schema)
     if err then return nil, err as http.Error end
 
-    return http.new_request("POST", path, headers, http.string_reader(body_str)), nil
+    return http.new_buffered_request("POST", path, headers, body_str), nil
 end
 
 function M:deserialize(response: http.Response, operation: schema_mod.OperationSchema): {string:any}, http.Error
@@ -102,6 +126,13 @@ function M:deserialize(response: http.Response, operation: schema_mod.OperationS
             message = message,
             status_code = response.status_code,
         }
+        -- Deserialize the modeled error's members onto the error.
+        local es, resolved = errors.resolve_shape(operation, code)
+        if es then
+            e.code = resolved
+            local members = self.codec:deserialize(body_str, es as schema_mod.Schema)
+            errors.merge_members(e as errors.Error, members as {string:any})
+        end
         return nil, e
     end
 

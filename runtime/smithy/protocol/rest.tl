@@ -163,7 +163,8 @@ function M.parse_header_value(v: string, member_schema: schema_mod.Schema): any
     elseif mtype == "number" or mtype == "integer" or mtype == "long"
         or mtype == "float" or mtype == "double" or mtype == "short" or mtype == "byte"
         or mtype == stype.INTEGER or mtype == stype.LONG or mtype == stype.FLOAT
-        or mtype == stype.DOUBLE or mtype == stype.SHORT or mtype == stype.BYTE then
+        or mtype == stype.DOUBLE or mtype == stype.SHORT or mtype == stype.BYTE
+        or mtype == stype.INT_ENUM then
         return tonumber(v)
     elseif mtype == "list" or mtype == stype.LIST then
         return M.parse_header_list(v, member_schema)
@@ -250,7 +251,8 @@ function M.parse_header_list(v: string, member_schema: schema_mod.Schema): {any}
             if etype == "integer" or etype == "long" or etype == "short"
                 or etype == "byte" or etype == "float" or etype == "double"
                 or etype == stype.INTEGER or etype == stype.LONG or etype == stype.SHORT
-                or etype == stype.BYTE or etype == stype.FLOAT or etype == stype.DOUBLE then
+                or etype == stype.BYTE or etype == stype.FLOAT or etype == stype.DOUBLE
+                or etype == stype.INT_ENUM then
                 items[idx] = tonumber(item as string)
             elseif etype == "boolean" or etype == stype.BOOLEAN then
                 items[idx] = ((item as string) == "true")

@@ -6,6 +6,7 @@ import java.util.stream.Collectors;
 import java.util.TreeSet;
 import software.amazon.smithy.model.knowledge.OperationIndex;
 import software.amazon.smithy.model.knowledge.TopDownIndex;
+import software.amazon.smithy.model.Model;
 import software.amazon.smithy.model.node.ArrayNode;
 import software.amazon.smithy.model.node.BooleanNode;
 import software.amazon.smithy.model.node.Node;
@@ -14,6 +15,7 @@ import software.amazon.smithy.model.node.NumberNode;
 import software.amazon.smithy.model.node.ObjectNode;
 import software.amazon.smithy.model.node.StringNode;
 import software.amazon.smithy.model.shapes.OperationShape;
+import software.amazon.smithy.model.shapes.Shape;
 import software.amazon.smithy.model.shapes.ServiceShape;
 import software.amazon.smithy.model.shapes.ShapeType;
 import software.amazon.smithy.model.shapes.StructureShape;
@@ -48,23 +50,29 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
         "SDKAppendsGzipAndIgnoresHttpProvidedEncoding_ec2Query",
         "SDKAppendedGzipAfterProvidedEncoding_restJson1",
         "SDKAppendedGzipAfterProvidedEncoding_restXml",
+        "RpcV2JsonRequestCompressionGzip",
         // Content-MD5 not implemented
         "RestJsonHttpChecksumRequired",
         // Host prefix not implemented (endpoint concern, not protocol)
         "RestJsonHostWithPath",
-        "RestJsonHostWithPathNoBasePath",
         // Query-compatible mode header not implemented
         "QueryCompatibleAwsJson10CborSendsQueryModeHeader",
         "QueryCompatibleRpcV2CborSendsQueryModeHeader",
-        // Default value population not yet implemented
-        "RpcV2CborClientPopulatesDefaultValuesInInput",
-        "RpcV2CborClientPopulatesDefaultsValuesWhenMissingInResponse",
-        "RpcV2CborClientUsesExplicitlyProvidedMemberValuesOverDefaults"
+        "RpcV2JsonQueryCompatSendsQueryModeHeader",
+        // A Lua number is a double, so a long beyond 2^53 cannot round-trip.
+        // Supporting these needs an exact 64-bit integer representation.
+        "RpcV2JsonScalarMembersNumericMinima",
+        "RpcV2JsonScalarMembersNumericMaxima"
     );
+
+    // Set for the duration of a service's generation; used to resolve member
+    // targets when emitting test parameters.
+    private Model model;
 
     @Override
     public void writeAdditionalFiles(LuaContext context) {
         var model = context.model();
+        this.model = model;
         var service = context.service();
         var serviceNs = LuaSymbolProvider.getServiceNamespace(service);
         var topDown = TopDownIndex.of(model);
@@ -125,7 +133,7 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             }
             w.write("it($S, function()", tc.getId());
             w.indent();
-            w.write("local input = $L", nodesToLua(tc.getParams()));
+            w.write("local input = $L", nodesToLua(tc.getParams(), inputShape));
             w.write("local operation = schema.operation({");
             w.indent();
             w.write("id = shape_id.from($S, $S),", svc.getId().getNamespace(), opName);
@@ -154,6 +162,9 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             }
             for (var e : tc.getHeaders().entrySet()) {
                 w.write("h.assert_header(request, $S, $S)", e.getKey(), e.getValue());
+            }
+            for (var h : tc.getRequireHeaders()) {
+                w.write("h.assert_has_header(request, $S)", h);
             }
             for (var h : tc.getForbidHeaders()) {
                 w.write("h.assert_no_header(request, $S)", h);
@@ -226,7 +237,7 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
                 w.write("if output.$L then output.$L = h.read_body(output.$L) end",
                         streamingMember, streamingMember, streamingMember);
             }
-            writeParamAssertions(w, "output", tc.getParams());
+            writeParamAssertions(w, "output", tc.getParams(), outputShape);
             w.dedent();
             w.write("end)");
             w.write("");
@@ -255,7 +266,8 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             w.indent();
             w.write("id = shape_id.from($S, $S),", svc.getId().getNamespace(), opName);
             w.write("input = schema.new({ type = \"structure\" }),");
-            w.write("output = types.$L,", errorShape.getId().getName(svc));
+            w.write("output = schema.new({ type = \"structure\" }),");
+            w.write("errors = { types.$L },", errorShape.getId().getName(svc));
             w.write("traits = {},");
             w.dedent();
             w.write("})");
@@ -266,7 +278,7 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             w.write("assert.is_true(err.code == $S or (err.code and err.code:find($S, 1, true) ~= nil),",
                     errorName, errorName);
             w.write("    \"error code: expected $L, got: \" .. tostring(err.code))", errorName);
-            writeErrorParamAssertions(w, "err", tc.getParams());
+            writeErrorParamAssertions(w, "err", tc.getParams(), errorShape);
             w.dedent();
             w.write("end)");
             w.write("");
@@ -289,6 +301,7 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
         w.write("local traits = require(\"smithy.traits\")");
         w.write("local http = require(\"smithy.http\")");
         w.write("local h = require(\"smithy.testing\")");
+        w.write("local smithy = require(\"smithy\")");
 
         var serviceName = svc.getId().getName();
         var serviceNs = svc.getId().getNamespace();
@@ -354,19 +367,23 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
         w.write("}");
     }
 
-    private void writeParamAssertions(LuaWriter w, String var, ObjectNode params) {
+    private void writeParamAssertions(LuaWriter w, String var, ObjectNode params, Shape target) {
         if (params.isEmpty()) return;
-        w.write("local expected = $L", nodesToLua(params));
+        w.write("local expected = $L", nodesToLua(params, target));
         w.write("h.assert_deep_eq($L, expected, \"output\")", var);
     }
 
-    private void writeErrorParamAssertions(LuaWriter w, String var, ObjectNode params) {
+    private void writeErrorParamAssertions(LuaWriter w, String var, ObjectNode params, Shape errorShape) {
         if (params.isEmpty()) return;
         for (var e : params.getMembers().entrySet()) {
             var key = e.getKey().getValue();
+            var value = nodeToLua(e.getValue(), memberTarget(errorShape, key));
             if (key.equals("Message") || key.equals("message")) {
-                w.write("assert.are.equal($L, $L.message)", nodeToLua(e.getValue()), var);
+                w.write("assert.are.equal($L, $L.message)", value, var);
             }
+            // Modeled members are deserialized onto the error alongside the
+            // code and message.
+            w.write("h.assert_deep_eq($L.$L, $L, $S)", var, key, value, "error member " + key);
         }
     }
 
@@ -382,6 +399,7 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             if (name.contains("awsQuery")) return "awsQuery";
             if (name.contains("ec2Query")) return "ec2Query";
             if (name.contains("rpcv2Cbor")) return "rpcv2Cbor";
+            if (name.contains("rpcv2Json")) return "rpcv2Json";
         }
         return null;
     }
@@ -399,8 +417,31 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
     // --- Node to Lua literal ---
 
     private String nodesToLua(ObjectNode node) {
+        return nodesToLua(node, null);
+    }
+
+    private String nodesToLua(ObjectNode node, Shape target) {
         if (node == null || node.isEmpty()) return "{}";
-        return nodeToLua(node);
+        return nodeToLua(node, target);
+    }
+
+    /** Resolves the shape a member/element of {@code container} targets, or null. */
+    private Shape memberTarget(Shape container, String memberName) {
+        if (container == null || model == null) return null;
+        return container.getMember(memberName)
+                .map(m -> model.expectShape(m.getTarget()))
+                .orElse(null);
+    }
+
+    private Shape valueTarget(Shape container) {
+        if (container == null || model == null) return null;
+        if (container.asMapShape().isPresent()) {
+            return model.expectShape(container.asMapShape().get().getValue().getTarget());
+        }
+        if (container.asListShape().isPresent()) {
+            return model.expectShape(container.asListShape().get().getMember().getTarget());
+        }
+        return null;
     }
 
     private static boolean isLuaIdentifier(String s) {
@@ -415,17 +456,30 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
     }
 
     private String nodeToLua(Node node) {
+        return nodeToLua(node, null);
+    }
+
+    private String nodeToLua(Node node, Shape target) {
         if (node instanceof ObjectNode obj) {
             if (obj.isEmpty()) return "{}";
+            var isMap = target != null && target.asMapShape().isPresent();
+            var isDocument = target != null && target.getType() == ShapeType.DOCUMENT;
+            // A null map value or document entry is a value in its own right; a
+            // null structure or union member just means the member is not set.
+            var nullsAreValues = isMap || isDocument;
             var sb = new StringBuilder("{\n");
             for (var e : obj.getMembers().entrySet()) {
                 var key = e.getKey().getValue();
+                if (e.getValue() instanceof NullNode && !nullsAreValues) {
+                    continue;
+                }
                 if (isLuaIdentifier(key)) {
                     sb.append("    ").append(key);
                 } else {
                     sb.append("    [\"").append(escLuaStr(key)).append("\"]");
                 }
-                sb.append(" = ").append(nodeToLua(e.getValue())).append(",\n");
+                var childTarget = isMap ? valueTarget(target) : memberTarget(target, key);
+                sb.append(" = ").append(nodeToLua(e.getValue(), childTarget)).append(",\n");
             }
             sb.append("}");
             return sb.toString();
@@ -433,7 +487,7 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             if (arr.isEmpty()) return "{}";
             var sb = new StringBuilder("{\n");
             for (var elem : arr.getElements()) {
-                sb.append("    ").append(nodeToLua(elem)).append(",\n");
+                sb.append("    ").append(nodeToLua(elem, valueTarget(target))).append(",\n");
             }
             sb.append("}");
             return sb.toString();
@@ -444,11 +498,20 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
             if (val.equals("-Infinity")) return "-math.huge";
             return "\"" + escLuaStr(val) + "\"";
         } else if (node instanceof NumberNode num) {
+            // A Lua number literal is a double, so an arbitrary precision value
+            // would be rounded by the Lua lexer before the codec ever sees it.
+            // Emit the exact decimal as a string; smithy.numeric parses it.
+            if (target != null && (target.getType() == ShapeType.BIG_INTEGER
+                    || target.getType() == ShapeType.BIG_DECIMAL)) {
+                return "\"" + num.getValue().toString() + "\"";
+            }
             return num.getValue().toString();
         } else if (node instanceof BooleanNode bool) {
             return bool.getValue() ? "true" : "false";
         } else if (node instanceof NullNode) {
-            return "nil";
+            // A Lua nil in a table is unstorable and would silently drop the
+            // position, so a modeled null is the smithy.null sentinel.
+            return "smithy.null";
         }
         return "nil";
     }

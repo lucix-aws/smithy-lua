@@ -171,12 +171,14 @@ public final class LuaSymbolProvider implements SymbolProvider, ShapeVisitor<Sym
 
     @Override
     public Symbol bigIntegerShape(BigIntegerShape shape) {
-        return simpleSymbol("number");
+        // A smithy.numeric Numeric; see StructureGenerator#toTealType.
+        return simpleSymbol("any");
     }
 
     @Override
     public Symbol bigDecimalShape(BigDecimalShape shape) {
-        return simpleSymbol("number");
+        // A smithy.numeric Numeric; see StructureGenerator#toTealType.
+        return simpleSymbol("any");
     }
 
     @Override

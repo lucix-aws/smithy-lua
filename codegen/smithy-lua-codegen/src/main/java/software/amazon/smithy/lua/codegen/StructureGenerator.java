@@ -152,6 +152,10 @@ final class StructureGenerator {
         structShape.getTrait(ErrorTrait.class).ifPresent(t ->
                 traitEntries.add("[traits.ERROR] = { value = \"" + t.getValue() + "\" }"));
 
+        structShape.getTrait(software.amazon.smithy.aws.traits.protocols.AwsQueryErrorTrait.class)
+                .ifPresent(t -> traitEntries.add("[traits.AWS_QUERY_ERROR] = { code = \""
+                        + t.getCode() + "\", httpResponseCode = " + t.getHttpResponseCode() + " }"));
+
         structShape.getTrait(XmlNameTrait.class).ifPresent(t ->
                 traitEntries.add("[traits.XML_NAME] = { name = \"" + t.getValue() + "\" }"));
         if (traitEntries.stream().noneMatch(s -> s.contains("XML_NAME")) && !rawName.equals(name)) {
@@ -436,8 +440,12 @@ final class StructureGenerator {
         return switch (target.getType()) {
             case STRING, ENUM -> "string";
             case BOOLEAN -> "boolean";
-            case BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE,
-                 BIG_INTEGER, BIG_DECIMAL, INT_ENUM, TIMESTAMP -> "number";
+            case BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, INT_ENUM, TIMESTAMP -> "number";
+            // bigInteger/bigDecimal are carried by smithy.numeric values. Typed
+            // as `any` because the same record is used for input and output: on
+            // input a decimal string or a Lua number is accepted too, on output
+            // a smithy.numeric Numeric is always returned.
+            case BIG_INTEGER, BIG_DECIMAL -> "any";
             case BLOB -> "string";
             case LIST -> {
                 var member = target.asListShape().get().getMember();
@@ -466,7 +474,9 @@ final class StructureGenerator {
             case LONG -> "long";
             case FLOAT -> "float";
             case DOUBLE -> "double";
-            case BIG_INTEGER, BIG_DECIMAL, INT_ENUM -> "number";
+            case INT_ENUM -> "int_enum";
+            case BIG_INTEGER -> "bigInteger";
+            case BIG_DECIMAL -> "bigDecimal";
             case TIMESTAMP -> "timestamp";
             case BLOB -> "blob";
             case LIST -> "list";
@@ -488,8 +498,8 @@ final class StructureGenerator {
             case LONG -> "Long";
             case FLOAT -> "Float";
             case DOUBLE -> "Double";
-            case BIG_INTEGER -> "Integer";
-            case BIG_DECIMAL -> "Double";
+            case BIG_INTEGER -> "BigInteger";
+            case BIG_DECIMAL -> "BigDecimal";
             case TIMESTAMP -> "Timestamp";
             case BLOB -> "Blob";
             case DOCUMENT -> "Document";
@@ -509,7 +519,9 @@ final class StructureGenerator {
         }
         if (node.isStringNode()) return "\"" + node.expectStringNode().getValue()
                 .replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
-        if (node.isArrayNode()) return "{}";
+        // An empty Lua table cannot say whether it is a sequence or a mapping,
+        // which matters for a document-typed default: [] vs {} on the wire.
+        if (node.isArrayNode()) return "smithy.mark_array({})";
         if (node.isObjectNode()) return "{}";
         return "nil";
     }

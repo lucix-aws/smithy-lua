@@ -1,6 +1,7 @@
 -- smithy-lua runtime: restXml protocol
 
 local xml_codec = require("smithy.codec.xml")
+local errors = require("smithy.error")
 local http = require("smithy.http")
 local schema_mod = require("smithy.schema")
 local t = require("smithy.traits")
@@ -107,10 +108,10 @@ function M:serialize(input: {string:any}, _service: schema_mod.ServiceSchema, op
         end
     end
 
-    return http.new_request(method, url, headers, http.string_reader(body_str)), nil
+    return http.new_buffered_request(method, url, headers, body_str), nil
 end
 
-local function parse_xml_error(body_str: string, no_error_wrapping: boolean): string, string
+local function parse_xml_error(body_str: string, no_error_wrapping: boolean): string, string, xml_codec.XmlNode
     if not body_str or #body_str == 0 then return "UnknownError", "" end
     local node = xml_codec.parse_xml(body_str)
     if not node then return "UnknownError", "" end
@@ -131,7 +132,7 @@ local function parse_xml_error(body_str: string, no_error_wrapping: boolean): st
             if child.tag == "Message" or child.tag == "message" then message = child.text or message end
         end
     end
-    return code, message
+    return code, message, error_node
 end
 
 function M:deserialize(response: http.Response, operation: schema_mod.OperationSchema): {string:any}, http.Error
@@ -151,13 +152,24 @@ function M:deserialize(response: http.Response, operation: schema_mod.OperationS
     end
 
     if response.status_code < 200 or response.status_code >= 300 then
-        local code, message = parse_xml_error(body_str, self.no_error_wrapping)
+        local code, message, error_node = parse_xml_error(body_str, self.no_error_wrapping)
         local e: http.Error = {
             type = "api",
             code = code,
             message = message,
             status_code = response.status_code,
         }
+        -- The modeled members sit alongside Code and Message in the Error node.
+        local es, resolved = errors.resolve_shape(operation, code)
+        if es then
+            e.code = resolved
+            local bound = rest.bind_response(response, es as schema_mod.Schema)
+            errors.merge_members(e as errors.Error, bound as {string:any})
+            if error_node then
+                local members = xml_codec.decode_node(error_node, es as schema_mod.Schema, self.codec)
+                errors.merge_members(e as errors.Error, members as {string:any})
+            end
+        end
         return nil, e
     end
 

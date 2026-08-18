@@ -4,6 +4,7 @@ local json_codec = require("smithy.codec.json")
 local http = require("smithy.http")
 local t = require("smithy.traits")
 local schema_mod = require("smithy.schema")
+local errors = require("smithy.error")
 
 local record M
     content_type: string
@@ -44,7 +45,7 @@ function M:serialize(input: {string:any}, service: schema_mod.ServiceSchema, ope
     local hdrs: {string:string} = {}
     hdrs["Content-Type"] = ct
     hdrs["X-Amz-Target"] = target
-    return http.new_request(meth, path, hdrs, http.string_reader(body)), nil
+    return http.new_buffered_request(meth, path, hdrs, body), nil
 end
 
 local function parse_error_code(response: http.Response, body_table: {string:any}): string
@@ -92,6 +93,12 @@ function M:deserialize(response: http.Response, operation: schema_mod.OperationS
             message = message,
             status_code = response.status_code,
         }
+        local es, resolved = errors.resolve_shape(operation, code)
+        if es then
+            e.code = resolved
+            local members = self.codec:deserialize(body_str, es as schema_mod.Schema)
+            errors.merge_members(e as errors.Error, members as {string:any})
+        end
         return nil, e
     end
 

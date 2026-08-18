@@ -59,4 +59,16 @@ function M.new_request(method: string, url: string, headers: {string:string}, bo
     }
 end
 
+-- A request with a fully buffered body. Sets Content-Length, which protocols
+-- are expected to send for buffered payloads (and which MUST NOT be set for
+-- event streams -- those build their requests with new_request directly).
+function M.new_buffered_request(method: string, url: string, headers: {string:string}, body: string): M.Request
+    headers = headers or {}
+    body = body or ""
+    if #body > 0 then
+        headers["Content-Length"] = tostring(#body)
+    end
+    return M.new_request(method, url, headers, M.string_reader(body))
+end
+
 return M

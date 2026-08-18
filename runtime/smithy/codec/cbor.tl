@@ -5,6 +5,10 @@
 local bit = require("bit")
 local ffi = require("ffi")
 local schema_mod = require("smithy.schema")
+local numeric = require("smithy.numeric")
+local smithy = require("smithy")
+local base64 = require("smithy.base64")
+local t = require("smithy.traits")
 local stype = schema_mod.type
 
 local band, bor, lshift, rshift = bit.band, bit.bor, bit.lshift, bit.rshift
@@ -26,6 +30,8 @@ end
 local record M
     metamethod __index: M
     decode_item: function(data: string, pos: integer): any, integer
+    -- Decode preserving nulls and marking sequences, for body comparison.
+    decode_for_compare: function(data: string): any
 end
 
 local M_mt: metatable<M> = { __index = M }
@@ -43,6 +49,38 @@ local MT_ARRAY  = 4
 local MT_MAP    = 5
 local MT_TAG    = 6
 local MT_SIMPLE = 7
+
+-- RFC 8949 tags used by rpcv2Cbor for arbitrary precision numbers
+local TAG_BIGNUM_POS = 2
+local TAG_BIGNUM_NEG = 3
+local TAG_DECIMAL    = 4
+
+local format = string.format
+
+-- Marks a value the peer sent that cannot be represented in the modeled type,
+-- as opposed to a malformed document.
+local SERDE_ERR = "SerializationException: "
+
+local MAX_EXACT_INT = 9007199254740992 -- 2^53
+
+-- Length of a sequence, tolerating a nil hole; `#` is undefined at a hole.
+local function seq_len(seq: {any}): integer
+    local n = #seq
+    for k in pairs(seq as {any:any}) do
+        if type(k) == "number" then
+            local i = k as number
+            if i % 1 == 0 and i > n then n = i as integer end
+        end
+    end
+    return n
+end
+
+-- CBOR null decodes to nil by default, which loses the position of a null in an
+-- array or map. The schema-aware path asks for the sentinel instead.
+local null_sentinel = false
+
+-- See smithy.mark_array: distinguishes an empty array from an empty map.
+local mark_arrays = false
 
 local function encode_uint(mt: integer, n: number, buf: {string}, pos: integer): integer
     local major = lshift(mt, 5)
@@ -123,6 +161,25 @@ local function encode_text(s: string, buf: {string}, pos: integer): integer
     return pos
 end
 
+-- The unscaled value as a Lua number, or nil when a double cannot hold it
+-- exactly. 15 digits always fit; beyond that the value goes out as a bignum.
+local function unscaled_as_double(n: numeric.Numeric): number
+    local text = n:unscaled()
+    local digits = text:gsub("^%-", "")
+    if #digits > 15 then return nil end
+    local x = tonumber(text)
+    if x and x >= -MAX_EXACT_INT and x <= MAX_EXACT_INT then return x end
+    return nil
+end
+
+-- Tag 2 (unsigned bignum) or tag 3 (negative bignum, holding -1 - n) wrapping
+-- the big-endian magnitude of the unscaled value.
+local function encode_bignum(n: numeric.Numeric, buf: {string}, pos: integer): integer
+    local bytes, is_neg = n:cbor_unscaled_bytes()
+    pos = encode_uint(MT_TAG, is_neg and TAG_BIGNUM_NEG or TAG_BIGNUM_POS, buf, pos)
+    return encode_bytes(bytes, buf, pos)
+end
+
 local function encode_float32(v: number, buf: {string}, pos: integer): integer
     local f32 = ffi.new("float[1]")
     ffi_set(f32, 0, v)
@@ -142,8 +199,8 @@ end
 
 local BREAK = char(0xFF)
 
-local function encode_value(v: any, schema: schema_mod.Schema, buf: {string}, pos: integer): integer
-    if v == nil then
+local function encode_value(v: any, schema: schema_mod.Schema, buf: {string}, pos: integer, apply_defaults?: boolean): integer
+    if v == nil or smithy.is_null(v) then
         pos = pos + 1; buf[pos] = char(0xF6)
         return pos
     end
@@ -152,15 +209,29 @@ local function encode_value(v: any, schema: schema_mod.Schema, buf: {string}, po
 
     if st == stype.STRUCTURE then
         local members = schema:members() or {} as {string:schema_mod.Schema}
+        local values: {string:any} = {}
         local keys: {string} = {}
-        for k in pairs(members) do
-            if (v as {string:any})[k] ~= nil then keys[#keys + 1] = k end
+        for k, ms in pairs(members) do
+            local mv = (v as {string:any})[k]
+            if mv == nil and apply_defaults then
+                local def = ms:trait(t.DEFAULT) as {string:any}
+                if def then
+                    mv = def.value
+                    if mv ~= nil and ms.type == stype.BLOB then
+                        mv = base64.decode(mv as string)
+                    end
+                end
+            end
+            if mv ~= nil and not smithy.is_null(mv) then
+                keys[#keys + 1] = k
+                values[k] = mv
+            end
         end
         table.sort(keys)
         pos = pos + 1; buf[pos] = char(0xBF)
         for _, k in ipairs(keys) do
             pos = encode_text(k, buf, pos)
-            pos = encode_value((v as {string:any})[k], members[k], buf, pos)
+            pos = encode_value(values[k], members[k], buf, pos, true)
         end
         pos = pos + 1; buf[pos] = BREAK
         return pos
@@ -191,8 +262,8 @@ local function encode_value(v: any, schema: schema_mod.Schema, buf: {string}, po
         end
         local arr = v as {any}
         pos = pos + 1; buf[pos] = char(0x9F)
-        for i = 1, #arr do
-            pos = encode_value(arr[i], elem_schema, buf, pos)
+        for i = 1, seq_len(arr) do
+            pos = encode_value(arr[i], elem_schema, buf, pos, true)
         end
         pos = pos + 1; buf[pos] = BREAK
         return pos
@@ -226,8 +297,23 @@ local function encode_value(v: any, schema: schema_mod.Schema, buf: {string}, po
         or st == stype.LONG or st == stype.INT_ENUM then
         return encode_int(v as number, buf, pos)
 
-    elseif st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
-        error("bigInteger/bigDecimal not supported in CBOR codec")
+    elseif st == stype.BIG_INTEGER then
+        local bn, err = numeric.coerce(v, stype.BIG_INTEGER)
+        if err then error(err) end
+        return encode_bignum(bn, buf, pos)
+
+    elseif st == stype.BIG_DECIMAL then
+        local bn, err = numeric.coerce(v, stype.BIG_DECIMAL)
+        if err then error(err) end
+        -- Tag 4 (decimal fraction): [exponent, mantissa]
+        pos = encode_uint(MT_TAG, TAG_DECIMAL, buf, pos)
+        pos = encode_uint(MT_ARRAY, 2, buf, pos)
+        pos = encode_int(-bn.scale, buf, pos)
+        local mant = unscaled_as_double(bn)
+        if mant then
+            return encode_int(mant, buf, pos)
+        end
+        return encode_bignum(bn, buf, pos)
 
     elseif st == stype.FLOAT then
         local num = v as number
@@ -384,6 +470,7 @@ local function decode_item(data: string, pos: integer): any, integer
     elseif mt == MT_ARRAY then
         if info == 31 then
             local arr: {any} = {}
+            if mark_arrays then smithy.mark_array(arr) end
             local npos = pos
             while byte(data, npos + 1) ~= 0xFF do
                 local item: any
@@ -396,6 +483,7 @@ local function decode_item(data: string, pos: integer): any, integer
         local npos: integer
         len, npos = read_uint(data, pos, info)
         local arr: {any} = {}
+        if mark_arrays then smithy.mark_array(arr) end
         for i = 1, len as integer do
             arr[i], npos = decode_item(data, npos + 1)
         end
@@ -433,14 +521,52 @@ local function decode_item(data: string, pos: integer): any, integer
         tag, npos = read_uint(data, pos, info)
         local val: any
         val, npos = decode_item(data, npos + 1)
-        if tag == 1 then return val, npos end
+        if tag == TAG_BIGNUM_POS or tag == TAG_BIGNUM_NEG then
+            if type(val) ~= "string" then
+                return error("cbor: bignum tag " .. tag .. " requires a byte string")
+            end
+            local n, err = numeric.from_unscaled_bytes(val as string,
+                tag == TAG_BIGNUM_NEG, numeric.BIG_INTEGER, 0)
+            if err then return error("cbor: " .. err) end
+            return n, npos
+        end
+        if tag == TAG_DECIMAL then
+            local arr = val as {any}
+            if type(val) ~= "table" or #arr ~= 2 then
+                return error("cbor: decimal fraction tag requires a 2-element array")
+            end
+            local exponent = arr[1]
+            local mantissa = arr[2]
+            if type(exponent) ~= "number" then
+                return error("cbor: decimal fraction exponent must be an integer")
+            end
+            local scale = -(exponent as number)
+            local text: string
+            if numeric.is(mantissa) then
+                text = (mantissa as numeric.Numeric):unscaled()
+            elseif type(mantissa) == "number" then
+                text = format("%.0f", mantissa as number)
+            else
+                return error("cbor: decimal fraction mantissa must be an integer or bignum")
+            end
+            local n, err = numeric.from_unscaled_text(text, numeric.BIG_DECIMAL, scale as integer)
+            if err then return error("cbor: " .. err) end
+            return n, npos
+        end
         return val, npos
 
     elseif mt == MT_SIMPLE then
         if info == 20 then return false, pos end
         if info == 21 then return true, pos end
-        if info == 22 then return nil, pos end
-        if info == 23 then return nil, pos end
+        if info == 22 then
+            if null_sentinel then return smithy.null, pos end
+            return nil, pos
+        end
+        if info == 23 then
+            -- CBOR `undefined` is not supported by rpcv2Cbor; deserialize to null
+            if null_sentinel then return smithy.null, pos end
+            return nil, pos
+        end
         if info == 25 then
             local b1, b2 = byte(data, pos + 1, pos + 2)
             return decode_half(b1, b2), pos + 2
@@ -457,6 +583,10 @@ local function decode_schema_value(raw: any, schema: schema_mod.Schema): any
     if raw == nil then return nil end
     local st = schema.type
 
+    if smithy.is_null(raw) then
+        return nil
+    end
+
     if st == stype.STRUCTURE then
         if type(raw) ~= "table" then return raw end
         local members = schema:members() as {string:schema_mod.Schema}
@@ -465,6 +595,34 @@ local function decode_schema_value(raw: any, schema: schema_mod.Schema): any
             local ms = members[k]
             if ms then
                 result[k] = decode_schema_value(v, ms)
+            end
+        end
+        -- Fill in defaults the peer omitted, and error-correct a missing
+        -- required member with its zero value, as the JSON codec does.
+        if members then
+            for name, ms in pairs(members) do
+                if result[name] == nil then
+                    local def = ms:trait(t.DEFAULT) as {string:any}
+                    if def then
+                        local dv: any = def.value
+                        if dv ~= nil and ms.type == stype.BLOB then
+                            dv = base64.decode(dv as string)
+                        end
+                        result[name] = dv
+                    elseif ms:trait(t.REQUIRED) then
+                        local mt = ms.type
+                        if mt == stype.STRING or mt == stype.ENUM then result[name] = ""
+                        elseif mt == stype.BOOLEAN then result[name] = false
+                        elseif mt == stype.BYTE or mt == stype.SHORT or mt == stype.INTEGER
+                            or mt == stype.LONG or mt == stype.FLOAT or mt == stype.DOUBLE
+                            or mt == stype.INT_ENUM or mt == stype.TIMESTAMP then result[name] = 0
+                        elseif mt == stype.BIG_INTEGER or mt == stype.BIG_DECIMAL then
+                            result[name] = numeric.zero(mt)
+                        elseif mt == stype.BLOB then result[name] = ""
+                        elseif mt == stype.LIST or mt == stype.MAP then result[name] = {}
+                        end
+                    end
+                end
             end
         end
         return result
@@ -478,8 +636,12 @@ local function decode_schema_value(raw: any, schema: schema_mod.Schema): any
         end
         local result: {any} = {}
         local arr = raw as {any}
-        for i = 1, #arr do
-            result[i] = decode_schema_value(arr[i], elem_schema)
+        for i = 1, seq_len(arr) do
+            if arr[i] == nil or smithy.is_null(arr[i]) then
+                result[i] = smithy.null
+            else
+                result[i] = decode_schema_value(arr[i], elem_schema)
+            end
         end
         return result
 
@@ -492,7 +654,11 @@ local function decode_schema_value(raw: any, schema: schema_mod.Schema): any
         end
         local result: {string:any} = {}
         for k, v in pairs(raw as {string:any}) do
-            result[tostring(k)] = decode_schema_value(v, val_schema)
+            if smithy.is_null(v) then
+                result[tostring(k)] = smithy.null
+            else
+                result[tostring(k)] = decode_schema_value(v, val_schema)
+            end
         end
         return result
 
@@ -501,7 +667,7 @@ local function decode_schema_value(raw: any, schema: schema_mod.Schema): any
         local members = schema:members() as {string:schema_mod.Schema}
         local result: {string:any} = {}
         for k, v in pairs(raw as {string:any}) do
-            if k ~= "__type" then
+            if k ~= "__type" and not smithy.is_null(v) then
                 local ms = members[k]
                 if ms then
                     result[k] = decode_schema_value(v, ms)
@@ -523,10 +689,22 @@ local function decode_schema_value(raw: any, schema: schema_mod.Schema): any
     elseif st == stype.INTEGER or st == stype.SHORT or st == stype.BYTE
         or st == stype.LONG or st == stype.INT_ENUM
         or st == stype.FLOAT or st == stype.DOUBLE then
-        return tonumber(raw as number)
+        if numeric.is(raw) then
+            raw = (raw as numeric.Numeric):tonumber()
+        end
+        local n = tonumber(raw as number)
+        local range_err = numeric.check_range(n, st)
+        if range_err then
+            error(SERDE_ERR .. range_err)
+        end
+        return n
 
     elseif st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
-        error("bigInteger/bigDecimal not supported in CBOR codec")
+        -- A peer may send a value small enough to fit a plain CBOR integer,
+        -- so accept those as well as tagged bignums and decimal fractions.
+        local n, err = numeric.coerce(raw, st)
+        if err then error(SERDE_ERR .. err) end
+        return n
 
     elseif st == stype.TIMESTAMP then
         return tonumber(raw as number)
@@ -538,17 +716,41 @@ end
 
 function M.deserialize(_self: M, bytes: string, schema: schema_mod.Schema): any, {string:string}
     if not bytes or #bytes == 0 then return {}, nil end
+    null_sentinel = true
     local ok, raw, _ = pcall(decode_item, bytes, 1)
+    null_sentinel = false
     if not ok then
         return nil, { type = "sdk", message = "cbor decode: " .. tostring(raw) }
     end
     if schema then
-        local result = decode_schema_value(raw, schema)
+        local dok, result = pcall(decode_schema_value, raw, schema)
+        if not dok then
+            local msg = tostring(result)
+            local at = msg:find(SERDE_ERR, 1, true)
+            if at then
+                return nil, {
+                    type = "sdk",
+                    code = "SerializationException",
+                    message = "cbor deserialize: " .. msg:sub(at + #SERDE_ERR),
+                }
+            end
+            return nil, { type = "sdk", message = "cbor deserialize: " .. msg }
+        end
         return result, nil
     end
     return raw, nil
 end
 
 M.decode_item = decode_item
+
+function M.decode_for_compare(data: string): any
+    null_sentinel = true
+    mark_arrays = true
+    local ok, raw = pcall(decode_item, data, 1)
+    null_sentinel = false
+    mark_arrays = false
+    if not ok then return error(tostring(raw)) end
+    return raw
+end
 
 return M

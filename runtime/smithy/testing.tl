@@ -1,5 +1,7 @@
 -- smithy-lua runtime: test helpers for protocol tests
 
+local numeric = require("smithy.numeric")
+local smithy = require("smithy")
 local http = require("smithy.http")
 local json_decoder = require("smithy.json.decoder")
 local base64 = require("smithy.base64")
@@ -89,6 +91,16 @@ function M.assert_header(request: {string:any}, name: string, expected: string)
     assert(false, "header '" .. name .. "' not found")
 end
 
+-- Presence only, any value (@httpRequestTests requireHeaders).
+function M.assert_has_header(request: {string:any}, name: string)
+    local headers = request.headers as {string:string}
+    local lower_name = name:lower()
+    for k, _ in pairs(headers) do
+        if k:lower() == lower_name then return end
+    end
+    assert(false, "header '" .. name .. "' not found")
+end
+
 function M.assert_no_header(request: {string:any}, name: string)
     local headers = request.headers as {string:string}
     local lower_name = name:lower()
@@ -108,15 +120,28 @@ local function deep_eq(a: any, b: any): boolean
         if a ~= a and b ~= b then return true end
         return false
     end
+    if smithy.is_null(a) or smithy.is_null(b) then
+        return smithy.is_null(a) and smithy.is_null(b)
+    end
+    -- Arbitrary precision values compare by value against a Numeric, a decimal
+    -- string, or a Lua number, so expectations can be written either way.
+    if numeric.is(a) or numeric.is(b) then
+        local kind = numeric.is(a) and (a as numeric.Numeric).kind or (b as numeric.Numeric).kind
+        local na = numeric.coerce(a, kind)
+        local nb = numeric.coerce(b, kind)
+        if not na or not nb then return false end
+        return numeric.compare(na, nb) == 0
+    end
     if type(a) ~= "table" or type(b) ~= "table" then return false end
     local ta = a as {any:any}
     local tb = b as {any:any}
     for k, v in pairs(ta) do
         local bv = tb[k]
         if bv == nil then
-            -- actual has key, expected doesn't: allow if value is empty string or empty table
+            -- One tolerated difference: a streaming payload with no response body
+            -- surfaces as an empty value rather than an absent member, and the
+            -- protocol tests express it as absent. Everything else must match.
             if v == "" then -- ok, skip
-            elseif type(v) == "table" and next(v as {any:any}) == nil then -- ok, skip
             else return false end
         elseif not deep_eq(v, bv) then return false end
     end
@@ -126,10 +151,58 @@ local function deep_eq(a: any, b: any): boolean
     return true
 end
 
+-- Wire bodies are compared strictly: unlike a deserialized output (where a
+-- client may error-correct a missing required member into a zero value), a
+-- serialized body must match the expected document exactly. Nulls, empty
+-- containers and number precision all have to agree.
+local function strict_eq(a: any, b: any): boolean
+    if smithy.is_null(a) or smithy.is_null(b) then
+        return smithy.is_null(a) and smithy.is_null(b)
+    end
+
+    local a_raw = json_decoder.is_raw_number(a)
+    local b_raw = json_decoder.is_raw_number(b)
+    if a_raw or b_raw then
+        local at = a_raw and json_decoder.raw_number_text(a) or nil
+        local bt = b_raw and json_decoder.raw_number_text(b) or nil
+        if not at then at = tostring(a) end
+        if not bt then bt = tostring(b) end
+        if at == bt then return true end
+        -- Compare as exact decimals rather than doubles: 1 and 1.0 agree, but a
+        -- value that lost precision no longer matches the one that did not.
+        local na = numeric.parse(at, numeric.BIG_DECIMAL)
+        local nb = numeric.parse(bt, numeric.BIG_DECIMAL)
+        if na and nb then return numeric.compare(na, nb) == 0 end
+        return at == bt
+    end
+
+    if type(a) ~= "table" or type(b) ~= "table" then
+        if type(a) == "number" and type(b) == "number" then
+            if a ~= a and b ~= b then return true end
+        end
+        return a == b
+    end
+
+    -- [] and {} both decode to an empty table; the marker keeps them distinct.
+    if smithy.is_array(a) ~= smithy.is_array(b) then return false end
+
+    local ta = a as {any:any}
+    local tb = b as {any:any}
+    for k, v in pairs(ta) do
+        if not strict_eq(v, tb[k]) then return false end
+    end
+    for k in pairs(tb) do
+        if ta[k] == nil then return false end
+    end
+    return true
+end
+
 local function format_value(v: any, depth: integer): string
     depth = depth or 0
     if depth > 5 then return "..." end
     if type(v) == "string" then return "\"" .. (v as string) .. "\"" end
+    if smithy.is_null(v) then return "null" end
+    if numeric.is(v) then return (v as numeric.Numeric):text() end
     if type(v) ~= "table" then return tostring(v) end
     local t = v as {any:any}
     local parts: {string} = {}
@@ -149,11 +222,12 @@ end
 -- Body comparison helpers
 
 function M.assert_json_eq(actual: string, expected: string)
-    local a, err_a = json_decoder.decode(actual)
+    local opts = { raw_numbers = true, null_sentinel = true, mark_arrays = true }
+    local a, err_a = json_decoder.decode(actual, opts)
     assert(not err_a, "failed to decode actual JSON: " .. tostring(err_a) .. "\n  body: " .. actual)
-    local b, err_b = json_decoder.decode(expected)
+    local b, err_b = json_decoder.decode(expected, opts)
     assert(not err_b, "failed to decode expected JSON: " .. tostring(err_b))
-    if not deep_eq(a, b) then
+    if not strict_eq(a, b) then
         error("JSON mismatch:\n  expected: " .. expected .. "\n  actual:   " .. actual, 2)
     end
 end
@@ -222,7 +296,11 @@ function M.assert_xml_eq(actual: string, expected: string)
         for k, _ in pairs(b.attrs) do
             if a.attrs[k] == nil then return false end
         end
-        -- compare children (order-independent: match by tag+text)
+        -- Children are matched order-independently. XML map entry order is not
+        -- significant and services emit entries in arbitrary order, so the
+        -- harness cannot require document order here; without schema context it
+        -- cannot tell a map's entries from a list's elements. The cost is that a
+        -- permuted list would still compare equal.
         if #a.children ~= #b.children then return false end
         local used: {integer:boolean} = {}
         for _, ac in ipairs(a.children) do
@@ -268,13 +346,22 @@ function M.assert_form_eq(actual: string, expected: string)
     end
 end
 
+local function to_hex(s: string): string
+    return (s:gsub(".", function(c: string): string
+        return string.format("%02x", string.byte(c))
+    end))
+end
+
 function M.assert_cbor_eq(actual: string, expected: string)
     local cbor = require("smithy.codec.cbor") as {string:any}
-    local decode = cbor.decode_item as function(string, integer): any, integer
-    local a = decode(actual, 1)
-    local b = decode(expected, 1)
-    if not deep_eq(a, b) then
-        error("CBOR mismatch", 2)
+    local decode = cbor.decode_for_compare as function(string): any
+    local a = decode(actual)
+    local b = decode(expected)
+    if not strict_eq(a, b) then
+        error("CBOR mismatch:\n  expected: " .. format_value(b, 0)
+            .. "\n  actual:   " .. format_value(a, 0)
+            .. "\n  expected hex: " .. to_hex(expected)
+            .. "\n  actual hex:   " .. to_hex(actual), 2)
     end
 end
 

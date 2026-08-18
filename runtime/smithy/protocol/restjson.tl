@@ -3,6 +3,7 @@
 local json_codec = require("smithy.codec.json")
 local http = require("smithy.http")
 local schema_mod = require("smithy.schema")
+local errors = require("smithy.error")
 local t = require("smithy.traits")
 local rest = require("smithy.protocol.rest")
 
@@ -83,7 +84,7 @@ function M:serialize(input: {string:any}, _service: schema_mod.ServiceSchema, op
         end
     end
 
-    return http.new_request(method, url, headers, http.string_reader(body_str)), nil
+    return http.new_buffered_request(method, url, headers, body_str), nil
 end
 
 local function parse_error_code(response: http.Response, body_table: {string:any}): string
@@ -138,6 +139,16 @@ function M:deserialize(response: http.Response, operation: schema_mod.OperationS
             message = message,
             status_code = response.status_code,
         }
+        local es, resolved = errors.resolve_shape(operation, code)
+        if es then
+            e.code = resolved
+            -- Error members bind to headers and the response code as well as
+            -- the body.
+            local bound = rest.bind_response(response, es as schema_mod.Schema)
+            errors.merge_members(e as errors.Error, bound as {string:any})
+            local members = self.codec:deserialize(body_str, es as schema_mod.Schema)
+            errors.merge_members(e as errors.Error, members as {string:any})
+        end
         return nil, e
     end
 

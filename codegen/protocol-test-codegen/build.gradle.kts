@@ -56,11 +56,24 @@ tasks.register("generate-smithy-build") {
             val shapeId = service.id.toString()
             if (shapeId in excludedServices) return@forEach
 
+            // Mixin services (the shared protocol test corpus layers) carry test
+            // traits but no protocol trait; only the concrete services that mix
+            // them in are generatable.
+            if (service.hasTrait(software.amazon.smithy.model.traits.MixinTrait::class.javaObjectType)) {
+                return@forEach
+            }
+
             val svcName = service.id.name
             val projName = svcName.replace(Regex("([a-z0-9])([A-Z])"), "$1-$2").lowercase()
 
             projectionsBuilder.withMember(projName, Node.objectNodeBuilder()
                 .withMember("transforms", Node.fromNodes(
+                    // Service mixins must be resolved before pruning, otherwise
+                    // includeServices drops the mixin shapes that the concrete
+                    // service still declares.
+                    Node.objectNodeBuilder()
+                        .withMember("name", "flattenAndRemoveMixins")
+                        .build(),
                     Node.objectNodeBuilder()
                         .withMember("name", "includeServices")
                         .withMember("args", Node.objectNode()

@@ -4,6 +4,8 @@
 local encoder = require("smithy.json.encoder")
 local decoder = require("smithy.json.decoder")
 local schema_mod = require("smithy.schema")
+local numeric = require("smithy.numeric")
+local smithy = require("smithy")
 local t = require("smithy.traits")
 local base64 = require("smithy.base64")
 
@@ -12,9 +14,21 @@ local concat = table.concat
 local format = string.format
 local huge = math.huge
 
+-- Prefix used to mark deserialization failures that are the peer's fault
+-- (a value that cannot be represented in the modeled type) rather than a
+-- malformed document. Surfaced as a SerializationException error code.
+local SERDE_ERR = "SerializationException: "
+
 local record M
     use_json_name: boolean
-    use_bignum_strings: boolean
+    -- When true, `bigInteger` and `bigDecimal` are written as JSON strings
+    -- holding the full-precision decimal, and read back the same way. When
+    -- false they are written as JSON numbers. Required to be true by
+    -- rpcv2Json, and false by awsJson1_0, awsJson1_1 and restJson1.
+    use_string_for_arbitrary_precision: boolean
+    -- Some protocols (rpcv2Json) mandate a single timestamp encoding and
+    -- require @timestampFormat to be ignored entirely.
+    ignore_timestamp_format: boolean
     default_timestamp_format: string
 
     metamethod __index: M
@@ -35,9 +49,42 @@ function M.new(settings?: {string:any}): M
     settings = settings or {}
     return setmetatable({
         use_json_name = settings.use_json_name as boolean or false,
-        use_bignum_strings = settings.use_bignum_strings as boolean or false,
+        use_string_for_arbitrary_precision =
+            settings.use_string_for_arbitrary_precision as boolean or false,
+        ignore_timestamp_format = settings.ignore_timestamp_format as boolean or false,
         default_timestamp_format = settings.default_timestamp_format as string or schema_mod.timestamp.EPOCH_SECONDS,
     } as M, M_mt)
+end
+
+-- The length of a sequence, tolerating a nil hole. `#` is undefined at a hole
+-- ({1, nil, 45} reports 1 on LuaJIT), which would silently drop the tail. A
+-- trailing nil is still invisible -- nothing can recover a key that was never
+-- created, which is why sparse collections should carry smithy.null.
+local function seq_len(seq: {any}): integer
+    local n = #seq
+    for k in pairs(seq as {any:any}) do
+        if type(k) == "number" then
+            local i = k as number
+            if i % 1 == 0 and i > n then n = i as integer end
+        end
+    end
+    return n
+end
+
+-- A number may arrive as its source text when the decoder is preserving
+-- lexemes; anything that wants a Lua number goes through here.
+local function to_number(v: any): number
+    if decoder.is_raw_number(v) then
+        return tonumber(decoder.raw_number_text(v)) as number
+    end
+    return tonumber(v as number)
+end
+
+local function to_text(v: any): string
+    if decoder.is_raw_number(v) then
+        return decoder.raw_number_text(v)
+    end
+    return tostring(v)
 end
 
 local function wire_name(name: string, member_schema: schema_mod.Schema, use_json_name: boolean): string
@@ -77,7 +124,7 @@ local function encode_schema_value(v: any, schema: schema_mod.Schema, buf: {stri
                         end
                     end
                 end
-                if mv ~= nil then
+                if mv ~= nil and not smithy.is_null(mv) then
                     if not first then n = n + 1; buf[n] = "," end
                     first = false
                     n = encode_string(wire_name(name, ms, codec.use_json_name), buf, n)
@@ -93,9 +140,9 @@ local function encode_schema_value(v: any, schema: schema_mod.Schema, buf: {stri
         n = n + 1; buf[n] = "["
         local elem_schema = schema.list_member
         local arr = v as {any}
-        for i = 1, #arr do
+        for i = 1, seq_len(arr) do
             if i > 1 then n = n + 1; buf[n] = "," end
-            if arr[i] == nil then
+            if arr[i] == nil or smithy.is_null(arr[i]) then
                 n = n + 1; buf[n] = "null"
             elseif elem_schema then
                 n = encode_schema_value(arr[i], elem_schema, buf, n, codec, true)
@@ -118,7 +165,7 @@ local function encode_schema_value(v: any, schema: schema_mod.Schema, buf: {stri
             n = encode_string(keys[i], buf, n)
             n = n + 1; buf[n] = ":"
             local mv = map[keys[i]]
-            if mv == nil then
+            if mv == nil or smithy.is_null(mv) then
                 n = n + 1; buf[n] = "null"
             elseif val_schema then
                 n = encode_schema_value(mv, val_schema, buf, n, codec, true)
@@ -175,17 +222,25 @@ local function encode_schema_value(v: any, schema: schema_mod.Schema, buf: {stri
         return n
 
     elseif st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
-        if not codec.use_bignum_strings then
-            error("bigInteger/bigDecimal requires use_bignum_strings to be enabled")
+        local bn, err = numeric.coerce(v, st)
+        if err then error(err) end
+        local text = bn:text()
+        if codec.use_string_for_arbitrary_precision then
+            return encode_string(text, buf, n)
         end
-        return encode_string(tostring(v), buf, n)
+        -- Written as a JSON number: the canonical decimal text goes out
+        -- verbatim so the SDK itself never rounds. Whether the peer's parser
+        -- preserves it is out of our hands.
+        n = n + 1; buf[n] = text
+        return n
 
     elseif st == stype.BLOB then
         return encode_string(base64.encode(v as string), buf, n)
 
     elseif st == stype.TIMESTAMP then
         local ts_format = codec.default_timestamp_format
-        local tf = schema:trait(t.TIMESTAMP_FORMAT) as {string:string}
+        local tf = not codec.ignore_timestamp_format
+            and schema:trait(t.TIMESTAMP_FORMAT) as {string:string} or nil
         if tf then
             ts_format = tf.format
         end
@@ -224,6 +279,12 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
     local st = schema.type
 
     if v == nil then return nil end
+    -- A null carries no value for a shape: structure members and scalars treat
+    -- it as absent. Collections keep the sentinel so positions survive (see the
+    -- list and map branches below).
+    if smithy.is_null(v) then
+        return nil
+    end
 
     if st == stype.STRUCTURE then
         if type(v) ~= "table" then
@@ -260,7 +321,7 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
                     elseif mt == stype.BYTE or mt == stype.SHORT or mt == stype.INTEGER
                         or mt == stype.LONG or mt == stype.FLOAT or mt == stype.DOUBLE
                         or mt == stype.INT_ENUM or mt == stype.TIMESTAMP then result[name] = 0
-                    elseif mt == stype.BIG_INTEGER or mt == stype.BIG_DECIMAL then result[name] = "0"
+                    elseif mt == stype.BIG_INTEGER or mt == stype.BIG_DECIMAL then result[name] = numeric.zero(mt)
                     elseif mt == stype.BLOB then result[name] = ""
                     elseif mt == stype.LIST or mt == stype.MAP then result[name] = {}
                     end
@@ -276,8 +337,10 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
         local elem_schema = schema.list_member
         local result: {any} = {}
         local arr = v as {any}
-        for i = 1, #arr do
-            if elem_schema then
+        for i = 1, seq_len(arr) do
+            if smithy.is_null(arr[i]) or arr[i] == nil then
+                result[i] = smithy.null
+            elseif elem_schema then
                 local decoded, err = decode_schema_value(arr[i], elem_schema, codec)
                 if err then return nil, err end
                 result[i] = decoded
@@ -294,7 +357,9 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
         local val_schema = schema.map_value
         local result: {string:any} = {}
         for k, raw in pairs(v as {string:any}) do
-            if val_schema then
+            if smithy.is_null(raw) then
+                result[k] = smithy.null
+            elseif val_schema then
                 local decoded, err = decode_schema_value(raw, val_schema, codec)
                 if err then return nil, err end
                 result[k] = decoded
@@ -319,7 +384,9 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
         local result: {string:any} = {}
         for k, raw in pairs(v as {string:any}) do
             local entry = by_wire[k]
-            if entry then
+            -- Null members carry no value; the set member is the first one that
+            -- does. Services may send the unset members explicitly as null.
+            if entry and not smithy.is_null(raw) then
                 local decoded, err = decode_schema_value(raw, entry[2] as schema_mod.Schema, codec)
                 if err then return nil, err end
                 result[entry[1] as string] = decoded
@@ -329,14 +396,19 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
         return result
 
     elseif st == stype.STRING or st == stype.ENUM then
-        return tostring(v)
+        return to_text(v)
 
     elseif st == stype.BOOLEAN then
         return v and true or false
 
     elseif st == stype.INTEGER or st == stype.SHORT or st == stype.BYTE
         or st == stype.LONG or st == stype.INT_ENUM then
-        return tonumber(v as number)
+        local n = to_number(v)
+        local range_err = numeric.check_range(n, st)
+        if range_err then
+            return nil, SERDE_ERR .. range_err
+        end
+        return n
 
     elseif st == stype.FLOAT or st == stype.DOUBLE then
         if type(v) == "string" then
@@ -346,13 +418,29 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
             elseif s == "-Infinity" then return -huge
             end
         end
-        return tonumber(v as number)
+        return to_number(v)
 
     elseif st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
-        if not codec.use_bignum_strings then
-            return nil, "bigInteger/bigDecimal requires use_bignum_strings to be enabled"
+        if decoder.is_raw_number(v) then
+            local n, err = numeric.parse(decoder.raw_number_text(v), st)
+            if err then return nil, SERDE_ERR .. err end
+            return n
         end
-        return tostring(v)
+        if type(v) == "string" then
+            -- Protocols that put arbitrary precision in strings constrain the
+            -- lexical form, so hold the peer to it.
+            if codec.use_string_for_arbitrary_precision then
+                local n, err = numeric.parse_strict(v as string, st)
+                if err then return nil, SERDE_ERR .. err end
+                return n
+            end
+            local n, err = numeric.parse(v as string, st)
+            if err then return nil, SERDE_ERR .. err end
+            return n
+        end
+        local n, err = numeric.coerce(v, st)
+        if err then return nil, SERDE_ERR .. err end
+        return n
 
     elseif st == stype.BLOB then
         if type(v) == "string" then
@@ -363,7 +451,8 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
     elseif st == stype.TIMESTAMP then
         if type(v) == "string" then
             local ts_format = codec.default_timestamp_format
-            local tf = schema:trait(t.TIMESTAMP_FORMAT) as {string:string}
+            local tf = not codec.ignore_timestamp_format
+                and schema:trait(t.TIMESTAMP_FORMAT) as {string:string} or nil
             if tf then
                 ts_format = tf.format
             end
@@ -372,24 +461,35 @@ local function decode_schema_value(v: any, schema: schema_mod.Schema, codec: M):
             end
             return M._parse_iso8601(v as string)
         end
-        return tonumber(v as number)
+        return to_number(v)
 
     elseif st == stype.DOCUMENT then
-        return v
+        -- No schema to interpret against: numbers become Lua numbers.
+        return decoder.unwrap_raw_numbers(v)
 
     else
-        return v
+        return decoder.unwrap_raw_numbers(v)
     end
 end
 
 function M.deserialize(self: M, bytes: string, schema: schema_mod.Schema): any, {string:string}
-    local raw, err = decoder.decode(bytes)
+    local raw, err = decoder.decode(bytes, { raw_numbers = true, null_sentinel = true })
     if err then
         return nil, { type = "sdk", message = "json deserialize: " .. err }
     end
+    -- No schema to decode against (error payloads inspected generically):
+    -- hand back the plain document.
+    if not schema then
+        return decoder.unwrap_raw_numbers(raw), nil
+    end
     local result, derr = decode_schema_value(raw, schema, self)
     if derr then
-        return nil, { type = "sdk", message = "json deserialize: " .. derr }
+        local unrepresentable = derr:sub(1, #SERDE_ERR) == SERDE_ERR
+        return nil, {
+            type = "sdk",
+            code = unrepresentable and "SerializationException" or nil,
+            message = "json deserialize: " .. derr,
+        }
     end
     return result, nil
 end

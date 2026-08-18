@@ -67,6 +67,7 @@ public final class DirectedLuaCodegen
             writer.write("local schema = require(\"smithy.schema\")");
             writer.write("local prelude = require(\"smithy.prelude\")");
             writer.write("local traits = require(\"smithy.traits\")");
+            writer.write("local smithy = require(\"smithy\")");
             writer.write("");
             writer.write("local _N = $S", namespace);
             writer.write("");
@@ -333,8 +334,8 @@ public final class DirectedLuaCodegen
             case LONG -> "Long";
             case FLOAT -> "Float";
             case DOUBLE -> "Double";
-            case BIG_INTEGER -> "Integer";
-            case BIG_DECIMAL -> "Double";
+            case BIG_INTEGER -> "BigInteger";
+            case BIG_DECIMAL -> "BigDecimal";
             case TIMESTAMP -> "Timestamp";
             case BLOB -> "Blob";
             default -> "Document";

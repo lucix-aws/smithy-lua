@@ -2,8 +2,70 @@
 -- Decodes JSON strings to Lua values. No schema awareness — that's the codec's job.
 
 local record M
-    decode: function(s: string): any, string
+    record RawNumber
+        raw: string
+
+        metamethod __tostring: function(RawNumber): string
+    end
+
+    decode: function(s: string, opts?: {string:any}): any, string
+    is_null: function(v: any): boolean
+    is_array: function(v: any): boolean
+    is_raw_number: function(v: any): boolean
+    raw_number_text: function(v: any): string
+    unwrap_raw_numbers: function(v: any): any
     _decode_value: function(s: string, pos: integer): any, integer, string
+end
+
+local smithy = require("smithy")
+
+M.is_null = smithy.is_null
+
+-- JSON null decodes to nil by default, which loses the position of a null
+-- inside an array or object. Callers that care (the schema codec) ask for the
+-- sentinel instead.
+local null_sentinel = false
+
+-- An empty JSON array and an empty JSON object both decode to `{}`, so a
+-- comparison cannot tell `[]` from `{}` unless arrays are marked. Only the test
+-- harness needs this.
+local mark_arrays = false
+
+M.is_array = smithy.is_array
+
+local RawNumber_mt: metatable<M.RawNumber> = {
+    __tostring = function(self: M.RawNumber): string return self.raw end,
+}
+
+-- A JSON number is only as precise as whatever parses it. `bigInteger` and
+-- `bigDecimal` need the digits exactly as they appeared on the wire, so the
+-- codec can ask for numbers to be handed back as their source text and decide
+-- per-schema how to interpret them.
+local raw_numbers = false
+
+function M.is_raw_number(v: any): boolean
+    if type(v) ~= "table" then return false end
+    return (getmetatable(v as table) as any) == (RawNumber_mt as any)
+end
+
+function M.raw_number_text(v: any): string
+    return (v as M.RawNumber).raw
+end
+
+-- Replace every raw number in a decoded tree with a Lua number. Used for
+-- shapes with no schema to guide interpretation (documents).
+function M.unwrap_raw_numbers(v: any): any
+    if M.is_raw_number(v) then
+        return tonumber((v as M.RawNumber).raw)
+    end
+    if smithy.is_null(v) then return v end
+    if type(v) == "table" then
+        local t = v as {any:any}
+        for k, val in pairs(t) do
+            t[k] = M.unwrap_raw_numbers(val)
+        end
+    end
+    return v
 end
 
 local byte = string.byte
@@ -125,7 +187,7 @@ local function decode_string(s: string, pos: integer): string, integer, string
     end
 end
 
-local function decode_number(s: string, pos: integer): number, integer, string
+local function decode_number(s: string, pos: integer): any, integer, string
     local start = pos
     local p = find(s, "[^%d%.eE%+%-]", pos)
     if not p then p = #s + 1 end
@@ -134,6 +196,10 @@ local function decode_number(s: string, pos: integer): number, integer, string
     if not n then
         return nil, pos, "invalid number: " .. str
     end
+    if raw_numbers then
+        local box: M.RawNumber = setmetatable({ raw = str } as M.RawNumber, RawNumber_mt)
+        return box, p, nil
+    end
     return n, p, nil
 end
 
@@ -141,6 +207,9 @@ local function decode_array(s: string, pos: integer): {any}, integer, string
     pos = pos + 1 -- skip '['
     pos = skip_ws(s, pos)
     local arr: {any} = {}
+    if mark_arrays then
+        smithy.mark_array(arr)
+    end
     if byte(s, pos) == CHAR_RBRACKET then
         return arr, pos + 1, nil
     end
@@ -224,6 +293,9 @@ decode_value = function(s: string, pos: integer): any, integer, string
         return nil, pos, "invalid literal"
     elseif c == byte('n') then
         if sub(s, pos, pos + 3) == "null" then
+            if null_sentinel then
+                return smithy.null, pos + 4, nil
+            end
             return nil, pos + 4, nil
         end
         return nil, pos, "invalid literal"
@@ -234,13 +306,22 @@ decode_value = function(s: string, pos: integer): any, integer, string
     end
 end
 
-function M.decode(s: string): any, string
+function M.decode(s: string, opts?: {string:any}): any, string
     if type(s) ~= "string" then
         return nil, "expected string, got " .. type(s)
     end
-    local val, pos, err = decode_value(s, 1)
+    raw_numbers = opts ~= nil and opts.raw_numbers == true
+    null_sentinel = opts ~= nil and opts.null_sentinel == true
+    mark_arrays = opts ~= nil and opts.mark_arrays == true
+    local ok, val, pos, err = pcall(decode_value, s, 1)
+    raw_numbers = false
+    null_sentinel = false
+    mark_arrays = false
+    if not ok then
+        return nil, tostring(val)
+    end
     if err then
-        return nil, err .. " at position " .. tostring(pos)
+        return nil, (err as string) .. " at position " .. tostring(pos)
     end
     return val, nil
 end

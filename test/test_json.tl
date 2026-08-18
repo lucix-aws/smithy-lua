@@ -71,8 +71,14 @@ describe("json", function()
         assert.are.equal("null", encoder.encode(nil))
     end)
 
-    it("encode empty array", function()
-        assert.are.equal("[]", encoder.encode({}))
+    it("encode empty table as an object", function()
+        -- An empty Lua table is ambiguous; the encoder defaults to an object.
+        assert.are.equal("{}", encoder.encode({}))
+    end)
+
+    it("encode explicitly marked empty array", function()
+        local smithy = require("smithy")
+        assert.are.equal("[]", encoder.encode(smithy.mark_array({})))
     end)
 
     it("encode array", function()

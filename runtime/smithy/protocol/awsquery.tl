@@ -1,9 +1,11 @@
 -- smithy-lua runtime: awsQuery protocol
 
 local xml_codec = require("smithy.codec.xml")
+local errors = require("smithy.error")
 local base64 = require("smithy.base64")
 local http = require("smithy.http")
 local schema_mod = require("smithy.schema")
+local numeric = require("smithy.numeric")
 local t = require("smithy.traits")
 local stype = schema_mod.type
 
@@ -155,6 +157,14 @@ local function serialize_query(v: any, prefix: string, schema: schema_mod.Schema
         params[#params + 1] = pct_encode(prefix) .. "=" .. pct_encode(string.format("%.0f", v as number))
         return
 
+    elseif st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
+        -- Decimal text, at full precision. A value the caller supplied that we
+        -- cannot interpret is sent as provided for the service to reject.
+        local bn = numeric.coerce(v, st)
+        local text = bn and bn:text() or tostring(v)
+        params[#params + 1] = pct_encode(prefix) .. "=" .. pct_encode(text)
+        return
+
     elseif st == "document" and type(v) == "table" then
         local tbl = v as {string:any}
         if #(v as {any}) > 0 then
@@ -214,15 +224,15 @@ function M:serialize(input: {string:any}, _service: schema_mod.ServiceSchema, op
     local http_trait = operation:trait(t.HTTP) as {string:string}
     local hdrs: {string:string} = {}
     hdrs["Content-Type"] = "application/x-www-form-urlencoded"
-    return http.new_request(
+    return http.new_buffered_request(
         "POST",
         http_trait and http_trait.path or "/",
         hdrs,
-        http.string_reader(body)
+        body
     ), nil
 end
 
-local function parse_awsquery_error(body_str: string): string, string
+local function parse_awsquery_error(body_str: string): string, string, xml_codec.XmlNode
     if not body_str or #body_str == 0 then return "UnknownError", "" end
     local node = xml_codec.parse_xml(body_str)
     if not node then return "UnknownError", "" end
@@ -239,10 +249,10 @@ local function parse_awsquery_error(body_str: string): string, string
             if child.tag == "Message" or child.tag == "message" then message = child.text or message end
         end
     end
-    return code, message
+    return code, message, error_node
 end
 
-local function parse_ec2query_error(body_str: string): string, string
+local function parse_ec2query_error(body_str: string): string, string, xml_codec.XmlNode
     if not body_str or #body_str == 0 then return "UnknownError", "" end
     local node = xml_codec.parse_xml(body_str)
     if not node then return "UnknownError", "" end
@@ -265,7 +275,7 @@ local function parse_ec2query_error(body_str: string): string, string
             if child.tag == "Message" or child.tag == "message" then message = child.text or message end
         end
     end
-    return code, message
+    return code, message, error_node
 end
 
 function M:deserialize(response: http.Response, operation: schema_mod.OperationSchema): {string:any}, http.Error
@@ -278,15 +288,11 @@ function M:deserialize(response: http.Response, operation: schema_mod.OperationS
     if response.status_code < 200 or response.status_code >= 300 then
         local code: string
         local message: string
+        local error_node: xml_codec.XmlNode
         if self.ec2 then
-            code, message = parse_ec2query_error(body_str)
+            code, message, error_node = parse_ec2query_error(body_str)
         else
-            code, message = parse_awsquery_error(body_str)
-        end
-        local output_schema = operation.output
-        if output_schema and output_schema.id and output_schema:trait(t.ERROR) then
-            local oid = output_schema.id as any as {string:string}
-            code = oid.name
+            code, message, error_node = parse_awsquery_error(body_str)
         end
         local e: http.Error = {
             type = "api",
@@ -294,6 +300,16 @@ function M:deserialize(response: http.Response, operation: schema_mod.OperationS
             message = message,
             status_code = response.status_code,
         }
+        -- A service may declare a different wire code with @awsQueryError, so
+        -- resolution reports the shape name and picks up its members.
+        local es, resolved = errors.resolve_shape(operation, code)
+        if es then
+            e.code = resolved
+            if error_node then
+                local members = xml_codec.decode_node(error_node, es as schema_mod.Schema, self.xml)
+                errors.merge_members(e as errors.Error, members as {string:any})
+            end
+        end
         return nil, e
     end
 

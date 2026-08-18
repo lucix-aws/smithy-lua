@@ -32,6 +32,8 @@ local base64 = require("smithy.base64")
 local base64_encode = base64.encode
 local base64_decode = base64.decode
 local json_codec = require("smithy.codec.json")
+local numeric = require("smithy.numeric")
+local smithy = require("smithy")
 
 function M.new(settings: {string:any}): M
     settings = settings or {}
@@ -76,11 +78,16 @@ end
 
 local function simple_value(v: any, schema: schema_mod.Schema, codec: M): string
     local st = schema.type
+    -- XML has no null literal in these protocols; a null is an empty element.
+    if smithy.is_null(v) then return "" end
     if st == stype.BOOLEAN then return v and "true" or "false" end
     if st == stype.BLOB then return base64_encode(v as string) end
     if st == stype.TIMESTAMP then return format_timestamp(v as number, schema, codec) end
     if st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
-        error("bigInteger/bigDecimal not supported in XML codec")
+        -- Decimal text in the element, the same as integer and float
+        local bn, err = numeric.coerce(v, st)
+        if err then error(err) end
+        return bn:text()
     end
     if st == stype.FLOAT or st == stype.DOUBLE then
         local num = v as number
@@ -359,7 +366,9 @@ local function decode_simple(text: string, schema: schema_mod.Schema, codec: M):
     if st == stype.BOOLEAN then return text == "true" end
     if st == stype.BLOB then return base64_decode(text) end
     if st == stype.BIG_INTEGER or st == stype.BIG_DECIMAL then
-        error("bigInteger/bigDecimal not supported in XML codec")
+        local bn, err = numeric.parse(text, st)
+        if err then error("SerializationException: " .. err) end
+        return bn
     end
     if st == stype.TIMESTAMP then
         local n = tonumber(text)
@@ -374,7 +383,12 @@ local function decode_simple(text: string, schema: schema_mod.Schema, codec: M):
     end
     if st == stype.INTEGER or st == stype.LONG or st == stype.SHORT
         or st == stype.BYTE or st == stype.INT_ENUM or st == "number" then
-        return tonumber(text)
+        local n = tonumber(text)
+        local range_err = numeric.check_range(n, st)
+        if range_err then
+            error("SerializationException: " .. range_err)
+        end
+        return n
     end
     if st == stype.FLOAT or st == stype.DOUBLE then
         if text == "NaN" then return 0/0
@@ -537,7 +551,21 @@ function M.deserialize(self: M, bytes: string, schema: schema_mod.Schema, _root_
     if not node then
         return nil, { type = "sdk", message = "xml parse: empty document" }
     end
-    return decode_node(node as M.XmlNode, schema, self), nil
+    local dok, result = pcall(decode_node, node as M.XmlNode, schema, self)
+    if not dok then
+        local msg = tostring(result)
+        local marker = "SerializationException: "
+        local at = msg:find(marker, 1, true)
+        if at then
+            return nil, {
+                type = "sdk",
+                code = "SerializationException",
+                message = "xml deserialize: " .. msg:sub(at + #marker),
+            }
+        end
+        return nil, { type = "sdk", message = "xml deserialize: " .. msg }
+    end
+    return result, nil
 end
 
 M.parse_xml = parse_xml
