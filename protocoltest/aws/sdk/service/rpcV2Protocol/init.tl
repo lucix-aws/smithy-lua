@@ -28,6 +28,7 @@ local record Client
     rpcV2CborDenseMaps: function(Client, types.RpcV2CborDenseMapsInput, ? base_client.InvokeOptions): async.Operation<types.RpcV2CborDenseMapsOutput>
     rpcV2CborLists: function(Client, types.RpcV2CborListsInput, ? base_client.InvokeOptions): async.Operation<types.RpcV2CborListsOutput>
     rpcV2CborSparseMaps: function(Client, types.RpcV2CborSparseMapsInput, ? base_client.InvokeOptions): async.Operation<types.RpcV2CborSparseMapsOutput>
+    rpcV2CborUnions: function(Client, types.RpcV2CborUnionsInput, ? base_client.InvokeOptions): async.Operation<types.RpcV2CborUnionsOutput>
     simpleScalarProperties: function(Client, types.SimpleScalarPropertiesInput, ? base_client.InvokeOptions): async.Operation<types.SimpleScalarPropertiesOutput>
     sparseNullsOperation: function(Client, types.SparseNullsOperationInput, ? base_client.InvokeOptions): async.Operation<types.SparseNullsOperationOutput>
 end
@@ -115,6 +116,10 @@ end
 
 function C:rpcV2CborSparseMaps(input: types.RpcV2CborSparseMapsInput, options?: base_client.InvokeOptions): async.Operation<types.RpcV2CborSparseMapsOutput>
     return self:invokeOperation(schemas.Service as schema.ServiceSchema, schemas.RpcV2CborSparseMaps as schema.OperationSchema, input, options) as async.Operation<types.RpcV2CborSparseMapsOutput>
+end
+
+function C:rpcV2CborUnions(input: types.RpcV2CborUnionsInput, options?: base_client.InvokeOptions): async.Operation<types.RpcV2CborUnionsOutput>
+    return self:invokeOperation(schemas.Service as schema.ServiceSchema, schemas.RpcV2CborUnions as schema.OperationSchema, input, options) as async.Operation<types.RpcV2CborUnionsOutput>
 end
 
 function C:simpleScalarProperties(input: types.SimpleScalarPropertiesInput, options?: base_client.InvokeOptions): async.Operation<types.SimpleScalarPropertiesOutput>

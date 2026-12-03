@@ -216,6 +216,31 @@ describe("GreetingWithErrors FooError error", function()
             "error code: expected FooError, got: " .. tostring(err.code))
     end)
 
+    it("AwsJson11FooErrorWithDunderTypeAndDifferentNamespace", function()
+        local response = {
+            status_code = 500,
+            headers = {
+                ["Content-Type"] = "application/x-amz-json-1.1",
+            },
+            body = http.string_reader([[{
+                "__type": "aws.different.namespace#FooError"
+            }]]),
+        }
+        local operation = schema.operation({
+            id = shape_id.from("aws.protocoltests.json", "GreetingWithErrors"),
+            input = schema.new({ type = "structure" }),
+            output = schema.new({ type = "structure" }),
+            errors = { types.FooError },
+            traits = {},
+        })
+        local output, err = protocol:deserialize(response, operation)
+        assert.is_nil(output, "expected nil output for error response")
+        assert.is_not_nil(err, "expected error")
+        assert.are.equal("api", err.type)
+        assert.is_true(err.code == "FooError" or (err.code and err.code:find("FooError", 1, true) ~= nil),
+            "error code: expected FooError, got: " .. tostring(err.code))
+    end)
+
     it("AwsJson11FooErrorWithDunderTypeUriAndNamespace", function()
         local response = {
             status_code = 500,

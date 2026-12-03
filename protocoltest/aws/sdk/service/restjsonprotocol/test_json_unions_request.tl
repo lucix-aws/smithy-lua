@@ -309,4 +309,35 @@ describe("JsonUnions request", function()
         }]])
     end)
 
+    it("RestJsonSerializeNestedUnionValue", function()
+        local input = {
+            contents = {
+            unionValue = {
+            stringValue = "foo",
+        },
+        },
+        }
+        local operation = schema.operation({
+            id = shape_id.from("aws.protocoltests.restjson", "JsonUnions"),
+            input = types.JsonUnionsInput,
+            output = schema.new({ type = "structure" }),
+            traits = {
+                [traits.HTTP] = { method = "PUT", path = "/JsonUnions" },
+            },
+        })
+        local request, err = protocol:serialize(input, service, operation)
+        assert.is_nil(err, "serialize error: " .. tostring(err))
+        assert.are.equal("PUT", request.method)
+        h.assert_url_path(request.url, "/JsonUnions")
+        h.assert_header(request, "Content-Type", "application/json")
+        local body_str = h.read_body(request.body)
+        h.assert_json_eq(body_str, [[{
+            "contents": {
+                "unionValue": {
+                    "stringValue": "foo"
+                }
+            }
+        }]])
+    end)
+
 end)

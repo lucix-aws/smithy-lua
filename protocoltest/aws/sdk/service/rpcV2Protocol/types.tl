@@ -209,6 +209,10 @@ local record M
         blobList: {string}
     end
 
+    record RpcV2CborNestedUnion
+        stringValue: string
+    end
+
     record RpcV2CborSparseMapsInput
         sparseStructMap: {string : GreetingStruct}
         sparseNumberMap: {string : number}
@@ -223,6 +227,21 @@ local record M
         sparseBooleanMap: {string : boolean}
         sparseStringMap: {string : string}
         sparseSetMap: {string : {string}}
+    end
+
+    record RpcV2CborUnion
+        stringValue: string
+        unionValue: RpcV2CborNestedUnion
+    end
+
+    record RpcV2CborUnionsInput
+        contents: RpcV2CborUnion
+        otherValue: string
+    end
+
+    record RpcV2CborUnionsOutput
+        contents: RpcV2CborUnion
+        otherValue: string
     end
 
     record SimpleScalarPropertiesInput

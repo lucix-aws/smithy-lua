@@ -91,6 +91,29 @@ describe("GreetingWithErrors FooError error", function()
             "error code: expected FooError, got: " .. tostring(err.code))
     end)
 
+    it("RestJsonFooErrorUsingXAmznErrorTypeWithUriAndDifferentNamespace", function()
+        local response = {
+            status_code = 500,
+            headers = {
+                ["X-Amzn-Errortype"] = "aws.different.namespace#FooError:http://internal.amazon.com/coral/com.amazon.coral.validate/",
+            },
+            body = http.string_reader([[]]),
+        }
+        local operation = schema.operation({
+            id = shape_id.from("aws.protocoltests.restjson", "GreetingWithErrors"),
+            input = schema.new({ type = "structure" }),
+            output = schema.new({ type = "structure" }),
+            errors = { types.FooError },
+            traits = {},
+        })
+        local output, err = protocol:deserialize(response, operation)
+        assert.is_nil(output, "expected nil output for error response")
+        assert.is_not_nil(err, "expected error")
+        assert.are.equal("api", err.type)
+        assert.is_true(err.code == "FooError" or (err.code and err.code:find("FooError", 1, true) ~= nil),
+            "error code: expected FooError, got: " .. tostring(err.code))
+    end)
+
     it("RestJsonFooErrorUsingCode", function()
         local response = {
             status_code = 500,

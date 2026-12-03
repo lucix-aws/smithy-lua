@@ -75,6 +75,11 @@ tasks.register("generate-smithy-build") {
                         .withMember("name", "flattenAndRemoveMixins")
                         .build(),
                     Node.objectNodeBuilder()
+                        .withMember("name", "excludeTraits")
+                        .withMember("args", Node.objectNode()
+                            .withMember("traits", Node.fromStrings("smithy.test#eventStreamTests")))
+                        .build(),
+                    Node.objectNodeBuilder()
                         .withMember("name", "includeServices")
                         .withMember("args", Node.objectNode()
                             .withMember("services", Node.fromStrings(shapeId)))

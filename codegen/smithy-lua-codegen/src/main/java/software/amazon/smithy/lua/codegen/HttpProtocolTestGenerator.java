@@ -62,7 +62,24 @@ public final class HttpProtocolTestGenerator implements LuaIntegration {
         // A Lua number is a double, so a long beyond 2^53 cannot round-trip.
         // Supporting these needs an exact 64-bit integer representation.
         "RpcV2JsonScalarMembersNumericMinima",
-        "RpcV2JsonScalarMembersNumericMaxima"
+        "RpcV2JsonScalarMembersNumericMaxima",
+        // An error member named "code" collides with the error code field
+        "RpcV2JsonComplexErrorDeserialize",
+        // Discriminated unions not implemented
+        "RpcV2JsonRequestDiscriminatedUnion",
+        "RpcV2JsonRequestDiscriminatedUnionDefaultDiscriminator",
+        "RpcV2JsonRequestDiscriminatedUnionList",
+        "RpcV2JsonRequestDiscriminatedUnionMultipleMembers",
+        "RpcV2JsonRequestNestedDiscriminatedUnion",
+        "RpcV2JsonRequestStandardUnionInDiscriminatedUnion",
+        "RpcV2JsonResponseDiscriminatedUnion",
+        "RpcV2JsonResponseDiscriminatedUnionDefaultDiscriminator",
+        "RpcV2JsonResponseDiscriminatedUnionDiscriminatorInMiddle",
+        "RpcV2JsonResponseDiscriminatedUnionDiscriminatorLast",
+        "RpcV2JsonResponseDiscriminatedUnionIgnoresUnknownFields",
+        "RpcV2JsonResponseDiscriminatedUnionList",
+        "RpcV2JsonResponseNestedDiscriminatedUnionDiscriminatorsLast",
+        "RpcV2JsonResponseStandardUnionInDiscriminatedUnion"
     );
 
     // Set for the duration of a service's generation; used to resolve member

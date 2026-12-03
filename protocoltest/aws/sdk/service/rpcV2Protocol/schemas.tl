@@ -1015,6 +1015,19 @@ M.RpcV2CborListsOutput = schema.new({
     },
 })
 
+M.RpcV2CborNestedUnion = schema.new({
+    id = id.from(_N, "RpcV2CborNestedUnion"),
+    type = "union",
+    members = {
+        stringValue = schema.new({
+            id = id.from(_N, "RpcV2CborNestedUnion", "stringValue"),
+            type = "string",
+            name = "stringValue",
+            target_id = prelude.String.id,
+        }),
+    },
+})
+
 M.RpcV2CborSparseMapsInput = schema.new({
     id = id.from(_N, "RpcV2CborSparseMapsInputOutput"),
     type = "structure",
@@ -1105,6 +1118,66 @@ M.RpcV2CborSparseMapsOutput = schema.new({
             target_id = prelude.Document.id,
             map_key = prelude.String,
             map_value = schema.new({ type = "list", list_member = prelude.String }),
+        }),
+    },
+})
+
+M.RpcV2CborUnion = schema.new({
+    id = id.from(_N, "RpcV2CborUnion"),
+    type = "union",
+    members = {
+        stringValue = schema.new({
+            id = id.from(_N, "RpcV2CborUnion", "stringValue"),
+            type = "string",
+            name = "stringValue",
+            target_id = prelude.String.id,
+        }),
+        unionValue = schema.new({
+            id = id.from(_N, "RpcV2CborUnion", "unionValue"),
+            type = "union",
+            name = "unionValue",
+            target_id = id.from(_N, "RpcV2CborNestedUnion"),
+            target = M.RpcV2CborNestedUnion,
+        }),
+    },
+})
+
+M.RpcV2CborUnionsInput = schema.new({
+    id = id.from(_N, "RpcV2CborUnionInputOutput"),
+    type = "structure",
+    members = {
+        contents = schema.new({
+            id = id.from(_N, "RpcV2CborUnionsInput", "contents"),
+            type = "union",
+            name = "contents",
+            target_id = id.from(_N, "RpcV2CborUnion"),
+            target = M.RpcV2CborUnion,
+        }),
+        otherValue = schema.new({
+            id = id.from(_N, "RpcV2CborUnionsInput", "otherValue"),
+            type = "string",
+            name = "otherValue",
+            target_id = prelude.String.id,
+        }),
+    },
+})
+
+M.RpcV2CborUnionsOutput = schema.new({
+    id = id.from(_N, "RpcV2CborUnionInputOutput"),
+    type = "structure",
+    members = {
+        contents = schema.new({
+            id = id.from(_N, "RpcV2CborUnionsOutput", "contents"),
+            type = "union",
+            name = "contents",
+            target_id = id.from(_N, "RpcV2CborUnion"),
+            target = M.RpcV2CborUnion,
+        }),
+        otherValue = schema.new({
+            id = id.from(_N, "RpcV2CborUnionsOutput", "otherValue"),
+            type = "string",
+            name = "otherValue",
+            target_id = prelude.String.id,
         }),
     },
 })
@@ -1490,6 +1563,17 @@ M.RpcV2CborSparseMaps = schema.operation({
     id = id.from("smithy.protocoltests.rpcv2Cbor", "RpcV2CborSparseMaps"),
     input = M.RpcV2CborSparseMapsInput,
     output = M.RpcV2CborSparseMapsOutput,
+    traits = {
+        [traits.AUTH] = {
+            { scheme_id = "smithy.api#noAuth" },
+        },
+    },
+})
+
+M.RpcV2CborUnions = schema.operation({
+    id = id.from("smithy.protocoltests.rpcv2Cbor", "RpcV2CborUnions"),
+    input = M.RpcV2CborUnionsInput,
+    output = M.RpcV2CborUnionsOutput,
     traits = {
         [traits.AUTH] = {
             { scheme_id = "smithy.api#noAuth" },
