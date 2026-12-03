@@ -39,4 +39,26 @@ describe("NoInputAndNoOutput response", function()
         assert.is_nil(err, "deserialize error: " .. tostring(err and err.message or err))
     end)
 
+    it("QueryNoInputAndNoOutputWithResponseMetadata", function()
+        local response = {
+            status_code = 200,
+            headers = {
+            },
+            body = http.string_reader([[<NoInputAndNoOutputResponse>
+                <ResponseMetadata>
+                    <RequestId>abc-123</RequestId>
+                </ResponseMetadata>
+            </NoInputAndNoOutputResponse>
+            ]]),
+        }
+        local operation = schema.operation({
+            id = shape_id.from("aws.protocoltests.query", "NoInputAndNoOutput"),
+            input = schema.new({ type = "structure" }),
+            output = types.NoInputAndNoOutputOutput,
+            traits = {},
+        })
+        local output, err = protocol:deserialize(response, operation)
+        assert.is_nil(err, "deserialize error: " .. tostring(err and err.message or err))
+    end)
+
 end)

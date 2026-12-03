@@ -287,6 +287,38 @@ describe("JsonUnions response", function()
         h.assert_deep_eq(output, expected, "output")
     end)
 
+    it("RestJsonDeserializeNestedUnionValue", function()
+        local response = {
+            status_code = 200,
+            headers = {
+                ["Content-Type"] = "application/json",
+            },
+            body = http.string_reader([[{
+                "contents": {
+                    "unionValue": {
+                        "stringValue": "foo"
+                    }
+                }
+            }]]),
+        }
+        local operation = schema.operation({
+            id = shape_id.from("aws.protocoltests.restjson", "JsonUnions"),
+            input = schema.new({ type = "structure" }),
+            output = types.JsonUnionsOutput,
+            traits = {},
+        })
+        local output, err = protocol:deserialize(response, operation)
+        assert.is_nil(err, "deserialize error: " .. tostring(err and err.message or err))
+        local expected = {
+            contents = {
+            unionValue = {
+            stringValue = "foo",
+        },
+        },
+        }
+        h.assert_deep_eq(output, expected, "output")
+    end)
+
     it("RestJsonDeserializeIgnoreType", function()
         local response = {
             status_code = 200,

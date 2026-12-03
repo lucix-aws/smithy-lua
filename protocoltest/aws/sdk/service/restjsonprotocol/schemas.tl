@@ -3224,6 +3224,19 @@ M.RenamedGreeting = schema.new({
     },
 })
 
+M.NestedUnion = schema.new({
+    id = id.from(_N, "NestedUnion"),
+    type = "union",
+    members = {
+        stringValue = schema.new({
+            id = id.from(_N, "NestedUnion", "stringValue"),
+            type = "string",
+            name = "stringValue",
+            target_id = prelude.String.id,
+        }),
+    },
+})
+
 M.MyUnion = schema.new({
     id = id.from(_N, "MyUnion"),
     type = "union",
@@ -3292,6 +3305,13 @@ M.MyUnion = schema.new({
             name = "renamedStructureValue",
             target_id = id.from(_N, "GreetingStruct"),
             target = M.RenamedGreeting,
+        }),
+        unionValue = schema.new({
+            id = id.from(_N, "MyUnion", "unionValue"),
+            type = "union",
+            name = "unionValue",
+            target_id = id.from(_N, "NestedUnion"),
+            target = M.NestedUnion,
         }),
     },
 })

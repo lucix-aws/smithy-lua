@@ -652,6 +652,11 @@ local record M
         salutation: string
     end
 
+    -- A union used to test unions nested inside unions.
+    record NestedUnion
+        stringValue: string
+    end
+
     -- A union with a representative set of types for members.
     record MyUnion
         stringValue: string
@@ -664,6 +669,7 @@ local record M
         mapValue: {string : string}
         structureValue: GreetingStruct
         renamedStructureValue: RenamedGreeting
+        unionValue: NestedUnion
     end
 
     -- A shared structure that contains a single union member.
